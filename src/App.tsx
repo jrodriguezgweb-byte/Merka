@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Plus, Trash2 } from 'lucide-react';
 import { FilterTabs } from './components/FilterTabs';
 import { Header } from './components/Header';
 import { ProductCard } from './components/ProductCard';
 import { ProductForm } from './components/ProductForm';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import type { FilterValue, GroceryItem, GroceryItemInput, ProductCategory, ProductStatus } from './types';
 
-const STORAGE_KEY = 'la-lista-items';
+const TABLE_NAME = 'grocery_items';
 const categorySections: Array<{ key: ProductCategory; title: string; description: string }> = [
   {
     key: 'basic',
@@ -40,27 +41,61 @@ export default function App() {
   }, [filter, items]);
 
   useEffect(() => {
-    try {
-      const storedItems = window.localStorage.getItem(STORAGE_KEY);
-
-      if (storedItems) {
-        const parsedItems = JSON.parse(storedItems) as GroceryItem[];
-        setItems(parsedItems);
-      }
-    } catch {
-      setError('No pudimos recuperar la lista guardada en este dispositivo.');
-    } finally {
+    if (!isSupabaseConfigured || !supabase) {
+      setError('Falta configurar Supabase para compartir la lista entre la familia.');
       setIsLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (isLoading) {
       return;
     }
 
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-  }, [isLoading, items]);
+    const client = supabase;
+
+    void loadItems();
+
+    const channel = client
+      .channel('merka-grocery-items')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: TABLE_NAME },
+        () => {
+          void loadItems({ silent: true });
+        },
+      )
+      .subscribe();
+
+    const intervalId = window.setInterval(() => {
+      void loadItems({ silent: true });
+    }, 10000);
+
+    return () => {
+      window.clearInterval(intervalId);
+      void client.removeChannel(channel);
+    };
+  }, []);
+
+  async function loadItems(options?: { silent?: boolean }) {
+    if (!supabase) {
+      return;
+    }
+
+    if (!options?.silent) {
+      setIsLoading(true);
+    }
+
+    const { data, error: supabaseError } = await supabase
+      .from(TABLE_NAME)
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (supabaseError) {
+      setError('No pudimos cargar la lista compartida.');
+      setIsLoading(false);
+      return;
+    }
+
+    setItems((data ?? []) as GroceryItem[]);
+    setError(null);
+    setIsLoading(false);
+  }
 
   function openCreateForm() {
     setIsFormOpen(true);
@@ -75,27 +110,42 @@ export default function App() {
   }
 
   async function handleSubmit(values: GroceryItemInput) {
+    if (!supabase) {
+      setError('Configura Supabase para poder agregar productos.');
+      return;
+    }
+
     setIsSaving(true);
     setError(null);
 
-    const timestamp = new Date().toISOString();
-    const nextItem: GroceryItem = {
-      id: crypto.randomUUID(),
-      name: values.name,
-      quantity: values.quantity,
-      category: values.category,
-      status: 'pending',
-      created_at: timestamp,
-      updated_at: timestamp,
-    };
+    const { data, error: supabaseError } = await supabase
+      .from(TABLE_NAME)
+      .insert({
+        name: values.name,
+        quantity: values.quantity,
+        category: values.category,
+        status: 'pending' satisfies ProductStatus,
+      })
+      .select()
+      .single();
 
-    setItems((current) => [nextItem, ...current]);
+    if (supabaseError) {
+      setError('No pudimos agregar el producto a la lista.');
+      setIsSaving(false);
+      return;
+    }
 
+    setItems((current) => [data as GroceryItem, ...current]);
     setIsSaving(false);
     setIsFormOpen(false);
   }
 
   async function handleDelete(item: GroceryItem) {
+    if (!supabase) {
+      setError('Configura Supabase para poder eliminar productos.');
+      return;
+    }
+
     const shouldDelete = window.confirm(`¿Eliminar "${item.name}" de la lista?`);
 
     if (!shouldDelete) {
@@ -104,27 +154,85 @@ export default function App() {
 
     setBusyItemId(item.id);
     setError(null);
+
+    const { error: supabaseError } = await supabase.from(TABLE_NAME).delete().eq('id', item.id);
+
+    if (supabaseError) {
+      setError('No pudimos eliminar el producto.');
+      setBusyItemId(null);
+      return;
+    }
+
     setItems((current) => current.filter((currentItem) => currentItem.id !== item.id));
     setBusyItemId(null);
   }
 
   async function handleToggleStatus(item: GroceryItem) {
+    if (!supabase) {
+      setError('Configura Supabase para poder actualizar productos.');
+      return;
+    }
+
     const nextStatus: ProductStatus = item.status === 'pending' ? 'purchased' : 'pending';
 
     setBusyItemId(item.id);
     setError(null);
+
+    const { data, error: supabaseError } = await supabase
+      .from(TABLE_NAME)
+      .update({
+        status: nextStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', item.id)
+      .select()
+      .single();
+
+    if (supabaseError) {
+      setError('No pudimos actualizar el estado del producto.');
+      setBusyItemId(null);
+      return;
+    }
+
     setItems((current) =>
-      current.map((currentItem) =>
-        currentItem.id === item.id
-          ? {
-              ...currentItem,
-              status: nextStatus,
-              updated_at: new Date().toISOString(),
-            }
-          : currentItem,
-      ),
+      current.map((currentItem) => (currentItem.id === item.id ? (data as GroceryItem) : currentItem)),
     );
     setBusyItemId(null);
+  }
+
+  async function handleClearList() {
+    if (!supabase) {
+      setError('Configura Supabase para poder borrar la lista.');
+      return;
+    }
+
+    const shouldClear = window.confirm(
+      '¿Borrar toda la lista? Esta acción eliminará todos los productos para toda la familia.',
+    );
+
+    if (!shouldClear) {
+      return;
+    }
+
+    setIsLoading(true);
+    setError(null);
+
+    const { error: supabaseError } = await supabase
+      .from(TABLE_NAME)
+      .delete()
+      .in(
+        'id',
+        items.map((item) => item.id),
+      );
+
+    if (supabaseError) {
+      setError('No pudimos borrar la lista completa.');
+      setIsLoading(false);
+      return;
+    }
+
+    setItems([]);
+    setIsLoading(false);
   }
 
   return (
@@ -132,17 +240,40 @@ export default function App() {
       <div className="mx-auto flex min-h-screen w-full max-w-3xl flex-col px-4 pb-8 pt-6 sm:px-6">
         <Header pendingCount={pendingCount} />
 
-        <div className="mt-5 flex justify-center">
+        <div className="mt-5 flex flex-col items-center gap-3">
           <button
             type="button"
             onClick={openCreateForm}
+            disabled={!isSupabaseConfigured}
             style={{ backgroundColor: '#076530' }}
-            className="inline-flex items-center justify-center gap-2 rounded-[24px] border border-[#076530] px-5 py-4 text-base font-semibold text-white shadow-card transition hover:opacity-95"
+            className="inline-flex items-center justify-center gap-2 rounded-[24px] border border-[#076530] px-5 py-4 text-base font-semibold text-white shadow-card transition hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Plus size={20} />
             Agregar producto
           </button>
+
+          {items.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleClearList()}
+              disabled={!isSupabaseConfigured || isLoading}
+              className="inline-flex items-center justify-center gap-2 rounded-[24px] border border-red-200 bg-white px-5 py-3 text-sm font-semibold text-red-600 shadow-card transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <Trash2 size={16} />
+              Borrar lista
+            </button>
+          ) : null}
         </div>
+
+        {!isSupabaseConfigured ? (
+          <div className="mt-5 rounded-3xl border border-pine/20 bg-white/90 p-5 shadow-card">
+            <h2 className="text-lg font-semibold text-ink">Falta conectar Supabase</h2>
+            <p className="mt-2 text-sm text-ink/70">
+              Para que las 4 personas vean la misma lista, agrega <code>VITE_SUPABASE_URL</code> y{' '}
+              <code>VITE_SUPABASE_ANON_KEY</code> en tu entorno.
+            </p>
+          </div>
+        ) : null}
 
         <div className="mt-5">
           <FilterTabs activeFilter={filter} onChange={setFilter} />
@@ -163,7 +294,7 @@ export default function App() {
             <div className="rounded-[30px] bg-white/90 p-8 text-center shadow-card">
               <h2 className="text-lg font-semibold text-ink">La lista está vacía</h2>
               <p className="mt-2 text-sm text-ink/65">
-                Agrega el primer producto y se guardará en este dispositivo automáticamente.
+                Agrega el primer producto y quedará visible para toda la familia.
               </p>
             </div>
           ) : (
